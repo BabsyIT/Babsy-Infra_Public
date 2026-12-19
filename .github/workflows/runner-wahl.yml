@@ -1,0 +1,114 @@
+# Wiederverwendbar: wählt die Runner für die folgenden Jobs, eigene
+# (self-hosted: Mac minis, ARM64-Linux) oder von GitHub gehostete.
+#
+# Entscheid Stefan 19.12.2026, für alle BabsyIT-Repos: eigene Runner zuerst.
+# Ist ein passender eigener Runner online und frei, läuft der Job dort, sonst
+# auf GitHub. Übernommen aus der erprobten Rosenweg-Wahl
+# (Rosenweg/rosenweg-basis, runner-wahl.yml).
+#
+# Regeln:
+#   * pull_request eines öffentlichen Repos oder aus einem Fork: immer GitHub.
+#     Fremder Code läuft nie auf den eigenen Runnern.
+#   * Sonst je Runner-Art: frei (online, nicht busy) → eigen, sonst GitHub.
+#   * Ohne Zugang zur Runner-Liste (App fehlt, Fehler): eigene Runner. Lieber
+#     warten als unbemerkt Minuten verbrauchen.
+#
+# Die Runner-Liste liest der Job mit einer GitHub App der Organisation
+# (Berechtigung Organisation > Self-hosted runners: Read), Secrets
+# RUNNER_APP_ID / RUNNER_APP_KEY.
+#
+# Aufruf:
+#   jobs:
+#     wahl:
+#       uses: BabsyIT/Babsy-Infra_Public/.github/workflows/runner-wahl.yml@main
+#       secrets: inherit
+#     pruefen:
+#       needs: wahl
+#       # Scheitert die Wahl selbst (z. B. GitHub-Runner gesperrt, weil das
+#       # Billing hängt), trotzdem auf den eigenen Runnern laufen:
+#       if: ${{ !cancelled() }}
+#       runs-on: ${{ fromJSON(needs.wahl.outputs.babsy || '["self-hosted","babsy"]') }}
+#
+# Ausgaben (JSON, mit fromJSON lesen):
+#   babsy  ["self-hosted","babsy"]               oder "ubuntu-latest"
+#   linux  ["self-hosted","Linux","ARM64"]       oder "ubuntu-latest"
+#   mac    ["self-hosted","macOS","mac-mini"]    oder "macos-latest"
+name: Runner-Wahl
+
+on:
+  workflow_call:
+    secrets:
+      RUNNER_APP_ID: { required: false }
+      RUNNER_APP_KEY: { required: false }
+    outputs:
+      babsy:
+        description: runs-on für allgemeine Jobs (Node, Tests)
+        value: ${{ jobs.wahl.outputs.babsy }}
+      linux:
+        description: runs-on für Linux-Jobs (Docker, Datenbank)
+        value: ${{ jobs.wahl.outputs.linux }}
+      mac:
+        description: runs-on für macOS-Jobs
+        value: ${{ jobs.wahl.outputs.mac }}
+
+permissions: {}
+
+jobs:
+  wahl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      babsy: ${{ steps.w.outputs.babsy }}
+      linux: ${{ steps.w.outputs.linux }}
+      mac: ${{ steps.w.outputs.mac }}
+    env:
+      HAT_APP: ${{ secrets.RUNNER_APP_ID != '' && secrets.RUNNER_APP_KEY != '' }}
+      FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      OEFFENTLICHER_PR: ${{ github.event_name == 'pull_request' && !github.event.repository.private }}
+    steps:
+      - name: Zugang zur Runner-Liste
+        id: zugang
+        if: env.FORK != 'true' && env.OEFFENTLICHER_PR != 'true' && env.HAT_APP == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.RUNNER_APP_ID }}
+          private-key: ${{ secrets.RUNNER_APP_KEY }}
+          owner: BabsyIT
+
+      - name: Runner wählen
+        id: w
+        uses: actions/github-script@v9
+        env:
+          TOKEN: ${{ steps.zugang.outputs.token }}
+        with:
+          github-token: ${{ steps.zugang.outputs.token || github.token }}
+          script: |
+            const ARTEN = {
+              babsy: { eigen: ['self-hosted', 'babsy'], gh: 'ubuntu-latest' },
+              linux: { eigen: ['self-hosted', 'Linux', 'ARM64'], gh: 'ubuntu-latest' },
+              mac: { eigen: ['self-hosted', 'macOS', 'mac-mini'], gh: 'macos-latest' },
+            };
+            const setze = (wahl, grund) => {
+              for (const [art, w] of Object.entries(wahl)) core.setOutput(art, JSON.stringify(w));
+              core.info(grund);
+              core.summary.addRaw(`Runner: ${JSON.stringify(wahl)} (${grund})`, true).write();
+            };
+            const alle = (seite) => Object.fromEntries(Object.entries(ARTEN).map(([a, v]) => [a, v[seite]]));
+
+            if (process.env.FORK === 'true') return setze(alle('gh'), 'Fork: GitHub');
+            if (process.env.OEFFENTLICHER_PR === 'true') return setze(alle('gh'), 'PR eines öffentlichen Repos: GitHub');
+            if (!process.env.TOKEN) return setze(alle('eigen'), 'kein Zugang zur Runner-Liste: eigene Runner');
+            try {
+              const runner = await github.paginate('GET /orgs/{org}/actions/runners', { org: 'BabsyIT', per_page: 100 });
+              const wahl = {}, stand = [];
+              for (const [art, v] of Object.entries(ARTEN)) {
+                const passend = runner.filter((r) => v.eigen.every((l) => r.labels.some((x) => x.name.toLowerCase() === l.toLowerCase())));
+                const frei = passend.some((r) => r.status === 'online' && !r.busy);
+                wahl[art] = frei ? v.eigen : v.gh;
+                stand.push(`${art}: ${passend.length} passend, frei=${frei}`);
+              }
+              setze(wahl, stand.join('; '));
+            } catch (e) {
+              setze(alle('eigen'), `Runner-Liste nicht lesbar (${e.status || e.message}): eigene Runner`);
+            }
